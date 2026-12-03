@@ -13,18 +13,25 @@
 #include <string>
 #include <utility>
 
+#include "absl/cleanup/cleanup.h"
 #include "absl/status/status.h"
 #include "absl/strings/str_format.h"
 #include "gmock/gmock.h"
 #include "google/protobuf/text_format.h"
 #include "gtest/gtest.h"
 #include "src/coordinator/metadata_manager.h"
+#include "src/metrics.h"
 #include "testing/common.h"
 #include "testing/coordinator/common.h"
+#include "vmsdk/src/log.h"
 #include "vmsdk/src/testing_infra/module.h"
 #include "vmsdk/src/valkey_module_api/valkey_module.h"
 
 namespace valkey_search {
+
+namespace options {
+vmsdk::config::Number &GetMaxIndexNameLen();
+}
 
 class SchemaManagerTest : public ValkeySearchTest {
  public:
@@ -430,6 +437,46 @@ TEST_F(SchemaManagerTest, TestLoadIndexNoReplication) {
       SchemaManager::Instance().GetIndexSchema(db_num_, index_name_));
 }
 
+TEST_F(SchemaManagerTest, TestLoadIndexOverNameLimitCountsAsRestored) {
+  ON_CALL(*kMockValkeyModule, GetContextFromIO(testing::_))
+      .WillByDefault(testing::Return(&fake_ctx_));
+  VMSDK_EXPECT_OK(vmsdk::InitLogging(&fake_ctx_, "VERBOSE"));
+
+  FakeSafeRDB fake_rdb;
+  auto section = std::make_unique<data_model::RDBSection>();
+  section->set_type(data_model::RDB_SECTION_INDEX_SCHEMA);
+  section->mutable_index_schema_contents()->CopyFrom(test_index_schema_proto_);
+  // A newline and a multi-byte character cut by the 64-byte log prefix.
+  section->mutable_index_schema_contents()->set_name(
+      "a\nb" + std::string(60, 'x') + "é");
+  section->set_supplemental_count(0);
+
+  auto &stats = Metrics::GetStats();
+  stats.rdb_restore_completed_indexes = 0;
+  EXPECT_CALL(*kMockValkeyModule,
+              Log(testing::_, testing::_,
+                  testing::AllOf(testing::HasSubstr("starts with a\\nb"),
+                                 testing::Not(testing::HasSubstr("\n")))))
+      .Times(1);
+  EXPECT_CALL(*kMockValkeyModule,
+              Log(testing::_, testing::_,
+                  testing::Not(testing::HasSubstr("starts with"))))
+      .Times(testing::AnyNumber());
+  VMSDK_EXPECT_OK(options::GetMaxIndexNameLen().SetValue(4));
+  SetDebugMode(true);
+  VMSDK_EXPECT_OK(vmsdk::config::GetHideUserDataFromLog().SetValue(false));
+  absl::Cleanup restore = [] {
+    VMSDK_EXPECT_OK(vmsdk::config::GetHideUserDataFromLog().SetValue(true));
+    SetDebugMode(false);
+    VMSDK_EXPECT_OK(options::GetMaxIndexNameLen().SetValue(1024));
+  };
+  VMSDK_EXPECT_OK(SchemaManager::Instance().LoadIndex(
+      &fake_ctx_, std::move(section), SupplementalContentIter(&fake_rdb, 0)));
+
+  EXPECT_EQ(stats.rdb_restore_completed_indexes.load(), 1);
+  EXPECT_EQ(SchemaManager::Instance().GetNumberOfIndexSchemas(), 0);
+}
+
 TEST_F(SchemaManagerTest,
        TestCreateIndexSchemaSetsFingerprintVersionForNonZeroDb) {
   constexpr uint32_t kDbNum = 5;
@@ -487,6 +534,32 @@ TEST_F(SchemaManagerTest,
 
   EXPECT_EQ(schema->GetFingerprint(), expected_fingerprint);
   EXPECT_EQ(schema->GetVersion(), expected_version);
+}
+
+TEST_F(SchemaManagerTest, TestMetadataUpdateRemovesIndexOverNameLimit) {
+  coordinator::MetadataManager::InitInstance(std::move(test_metadata_manager_));
+  SchemaManager::InitInstance(std::make_unique<TestableSchemaManager>(
+      &fake_ctx_, []() {}, nullptr, /*coordinator_enabled=*/true));
+  VMSDK_EXPECT_OK(SchemaManager::Instance().CreateIndexSchema(
+      &fake_ctx_, test_index_schema_proto_));
+  VMSDK_EXPECT_OK(
+      SchemaManager::Instance().GetIndexSchema(db_num_, index_name_));
+
+  // The limit is lowered below the name length of the live index, then the
+  // cluster metadata for that index updates.
+  VMSDK_EXPECT_OK(options::GetMaxIndexNameLen().SetValue(4));
+  absl::Cleanup restore = [] {
+    VMSDK_EXPECT_OK(options::GetMaxIndexNameLen().SetValue(1024));
+  };
+  coordinator::GlobalMetadataEntry entry;
+  entry.set_version(1);
+  entry.mutable_content()->PackFrom(test_index_schema_proto_);
+  VMSDK_EXPECT_OK(coordinator::MetadataManager::Instance().TriggerCallbacks(
+      kSchemaManagerMetadataTypeName,
+      coordinator::ObjName(db_num_, index_name_), entry));
+
+  EXPECT_TRUE(absl::IsNotFound(
+      SchemaManager::Instance().GetIndexSchema(db_num_, index_name_).status()));
 }
 
 TEST_F(SchemaManagerTest, TestLoadIndexExistingData) {

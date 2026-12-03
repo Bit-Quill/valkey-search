@@ -174,7 +174,7 @@ void ClusterInfoFanoutOperation::ResetForRetry() {
 // error
 bool ClusterInfoFanoutOperation::ShouldRetry() {
   return !inconsistent_state_error_nodes.empty() ||
-         !communication_error_nodes.empty() || !index_name_error_nodes.empty();
+         !communication_error_nodes.empty() || HasRetryableIndexNameError();
 }
 
 }  // namespace valkey_search::query::cluster_info_fanout

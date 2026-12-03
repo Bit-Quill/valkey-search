@@ -8,13 +8,18 @@
 #include <algorithm>
 #include <iterator>
 #include <string>
+#include <tuple>
 #include <vector>
 
+#include "absl/cleanup/cleanup.h"
 #include "gmock/gmock.h"
 #include "gtest/gtest.h"
 #include "src/commands/commands.h"
 #include "src/commands/ft_create_parser.h"
+#include "src/coordinator/server.h"
 #include "src/indexes/index_base.h"
+#include "src/query/cluster_info_fanout_operation.h"
+#include "src/query/primary_info_fanout_operation.h"
 #include "src/schema_manager.h"
 #include "src/valkey_search_options.h"
 #include "testing/common.h"
@@ -26,7 +31,8 @@ namespace valkey_search {
 
 namespace options {
 vmsdk::config::Number& GetMaxIndexes();
-}
+vmsdk::config::Number& GetMaxIndexNameLen();
+}  // namespace options
 
 namespace {
 
@@ -510,6 +516,85 @@ TEST_F(FTCreateTest, ReplicationBehaviorCoordinatorDisabled) {
       "FT.CREATE", "test_idx", "schema", "vec", "vector",          "FLAT", "6",
       "TYPE",      "FLOAT32",  "DIM",    "3",   "DISTANCE_METRIC", "IP"};
   ExecuteFTCreateCommand(&fake_ctx_, argv);
+}
+
+// A node reports a missing index with a distinct error type and gRPC status
+// code only when the name is over its own limit, because the remote client
+// recovers the type from the status code alone.
+TEST_F(FTCreateTest, InfoResponseFlagsNameOverLimit) {
+  VMSDK_EXPECT_OK(options::GetMaxIndexNameLen().SetValue(4));
+  absl::Cleanup restore = [] {
+    VMSDK_EXPECT_OK(options::GetMaxIndexNameLen().SetValue(1024));
+  };
+  for (const auto& [name, error_type, code] :
+       {std::tuple{"longname",
+                   coordinator::FanoutErrorType::INDEX_NAME_LENGTH_ERROR,
+                   grpc::StatusCode::INVALID_ARGUMENT},
+        std::tuple{"name", coordinator::FanoutErrorType::INDEX_NAME_ERROR,
+                   grpc::StatusCode::NOT_FOUND}}) {
+    coordinator::InfoIndexPartitionRequest request;
+    request.set_db_num(0);
+    request.set_index_name(name);
+    auto [status, response] =
+        coordinator::Service::GenerateInfoResponse(request);
+    EXPECT_EQ(status.error_code(), code) << name;
+    EXPECT_EQ(response.error_type(), error_type) << name;
+    EXPECT_FALSE(response.exists()) << name;
+  }
+}
+
+// The FT.CREATE consistency check and the FT.INFO fanouts retry while a node
+// has not yet applied the index, but not when the node skipped it for its name
+// length.
+TEST_F(FTCreateTest, ConsistencyCheckRetryOnNameLength) {
+  ExecuteFTCreateCommand(&fake_ctx_,
+                         {"FT.CREATE", "idx", "schema", "t", "tag"});
+  vmsdk::cluster_map::NodeInfo node;
+  node.is_local = true;
+  auto respond = [&](coordinator::FanoutErrorType type) {
+    coordinator::InfoIndexPartitionResponse resp;
+    resp.set_error("index missing");
+    resp.set_error_type(type);
+    return resp;
+  };
+
+  query::cluster_info_fanout::ClusterInfoFanoutOperation too_long(
+      0, "idx", 5000, false, false);
+  too_long.OnResponse(
+      respond(coordinator::FanoutErrorType::INDEX_NAME_LENGTH_ERROR), node);
+  EXPECT_FALSE(too_long.ShouldRetry());
+  too_long.GenerateReply(&fake_ctx_, nullptr, 0);
+  EXPECT_EQ(fake_ctx_.reply_capture.GetReply(),
+            "-Index name is longer than search.max-index-name-length on at "
+            "least one cluster node, which did not create the index.\r\n");
+
+  query::cluster_info_fanout::ClusterInfoFanoutOperation missing(0, "idx", 5000,
+                                                                 false, false);
+  missing.OnResponse(respond(coordinator::FanoutErrorType::INDEX_NAME_ERROR),
+                     node);
+  EXPECT_TRUE(missing.ShouldRetry());
+
+  // One node that skipped the index does not hide another that has not
+  // applied it yet.
+  query::cluster_info_fanout::ClusterInfoFanoutOperation mixed(0, "idx", 5000,
+                                                               false, false);
+  mixed.OnResponse(
+      respond(coordinator::FanoutErrorType::INDEX_NAME_LENGTH_ERROR), node);
+  mixed.OnResponse(respond(coordinator::FanoutErrorType::INDEX_NAME_ERROR),
+                   node);
+  EXPECT_TRUE(mixed.ShouldRetry());
+
+  query::primary_info_fanout::PrimaryInfoFanoutOperation primary_too_long(
+      0, "idx", 5000, false, false);
+  primary_too_long.OnResponse(
+      respond(coordinator::FanoutErrorType::INDEX_NAME_LENGTH_ERROR), node);
+  EXPECT_FALSE(primary_too_long.ShouldRetry());
+
+  query::primary_info_fanout::PrimaryInfoFanoutOperation primary_missing(
+      0, "idx", 5000, false, false);
+  primary_missing.OnResponse(
+      respond(coordinator::FanoutErrorType::INDEX_NAME_ERROR), node);
+  EXPECT_TRUE(primary_missing.ShouldRetry());
 }
 
 // Non-English languages are supported for module version >= 1.4.

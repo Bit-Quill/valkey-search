@@ -406,8 +406,14 @@ Service::GenerateInfoResponse(
     response.set_exists(false);
     response.set_index_name(index_name);
     response.set_error(status_or_schema.status().ToString());
-    response.set_error_type(coordinator::FanoutErrorType::INDEX_NAME_ERROR);
-    grpc::Status error_status(grpc::StatusCode::NOT_FOUND,
+    // The remote client derives the error type from the gRPC status code
+    // alone, so a name this node skipped needs a code of its own.
+    const bool name_too_long = SchemaManager::IsIndexNameOverLimit(index_name);
+    response.set_error_type(
+        name_too_long ? coordinator::FanoutErrorType::INDEX_NAME_LENGTH_ERROR
+                      : coordinator::FanoutErrorType::INDEX_NAME_ERROR);
+    grpc::Status error_status(name_too_long ? grpc::StatusCode::INVALID_ARGUMENT
+                                            : grpc::StatusCode::NOT_FOUND,
                               status_or_schema.status().ToString());
     return std::make_pair(error_status, response);
   }

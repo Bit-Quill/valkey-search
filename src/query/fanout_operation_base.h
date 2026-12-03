@@ -148,6 +148,11 @@ class FanoutOperationBase {
                       coordinator::FanoutErrorType::INDEX_NAME_ERROR);
                   break;
                 }
+                case grpc::StatusCode::INVALID_ARGUMENT: {
+                  resp.set_error_type(
+                      coordinator::FanoutErrorType::INDEX_NAME_LENGTH_ERROR);
+                  break;
+                }
                 case grpc::StatusCode::FAILED_PRECONDITION: {
                   resp.set_error_type(
                       coordinator::FanoutErrorType::INCONSISTENT_STATE_ERROR);
@@ -186,7 +191,13 @@ class FanoutOperationBase {
                        coordinator::FanoutErrorType error_type,
                        const vmsdk::cluster_map::NodeInfo &target) {
     absl::MutexLock lock(&mutex_);
-    if (error_type == coordinator::FanoutErrorType::INDEX_NAME_ERROR) {
+    if (error_type == coordinator::FanoutErrorType::INDEX_NAME_LENGTH_ERROR) {
+      // Also an index name error, so checks that count index_name_error_nodes
+      // (e.g. FT.DROPINDEX waiting for every node to lose the index) still see
+      // it.
+      index_name_error_nodes.push_back(target);
+      index_name_length_error_nodes.push_back(target);
+    } else if (error_type == coordinator::FanoutErrorType::INDEX_NAME_ERROR) {
       index_name_error_nodes.push_back(target);
     } else if (error_type ==
                coordinator::FanoutErrorType::INCONSISTENT_STATE_ERROR) {
@@ -199,8 +210,15 @@ class FanoutOperationBase {
   // decide which condition to run retry
   virtual bool ShouldRetry() = 0;
 
+  // A node that skipped the index for its name length never gets it, so only
+  // the other index name errors are worth a retry.
+  bool HasRetryableIndexNameError() const {
+    return index_name_error_nodes.size() > index_name_length_error_nodes.size();
+  }
+
   void ResetBaseForRetry() {
     index_name_error_nodes.clear();
+    index_name_length_error_nodes.clear();
     inconsistent_state_error_nodes.clear();
     communication_error_nodes.clear();
   };
@@ -236,6 +254,11 @@ class FanoutOperationBase {
                          target.socket_address.port));
         }
       }
+    }
+    if (!index_name_length_error_nodes.empty()) {
+      error_message =
+          "Index name is longer than search.max-index-name-length on at "
+          "least one cluster node, which did not create the index.";
     }
     // Log communication errors
     if (!communication_error_nodes.empty()) {
@@ -320,6 +343,8 @@ class FanoutOperationBase {
   absl::Mutex mutex_;
   std::unique_ptr<vmsdk::BlockedClient> blocked_client_;
   std::vector<vmsdk::cluster_map::NodeInfo> index_name_error_nodes;
+  // Subset of index_name_error_nodes whose name is over their length limit.
+  std::vector<vmsdk::cluster_map::NodeInfo> index_name_length_error_nodes;
   std::vector<vmsdk::cluster_map::NodeInfo> inconsistent_state_error_nodes;
   std::vector<vmsdk::cluster_map::NodeInfo> communication_error_nodes;
   std::vector<vmsdk::cluster_map::NodeInfo> targets_;

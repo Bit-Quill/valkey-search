@@ -22,6 +22,7 @@
 #include "absl/log/check.h"
 #include "absl/status/status.h"
 #include "absl/status/statusor.h"
+#include "absl/strings/escaping.h"
 #include "absl/strings/match.h"
 #include "absl/strings/str_cat.h"
 #include "absl/strings/str_format.h"
@@ -211,19 +212,25 @@ absl::Status SchemaManager::ImportIndexSchema(
   return absl::OkStatus();
 }
 
+bool SchemaManager::IsIndexNameOverLimit(absl::string_view name) {
+  return name.size() >
+         static_cast<size_t>(options::GetMaxIndexNameLen().GetValue());
+}
+
 namespace {
 
 // Logs and returns true when a loaded or received index has a name over the
 // limit, so the caller skips that index and goes on with the rest.
 bool SkipOverlongIndexName(ValkeyModuleCtx *ctx, uint32_t db_num,
                            absl::string_view name) {
-  const auto limit = options::GetMaxIndexNameLen().GetValue();
-  if (name.size() <= static_cast<size_t>(limit)) {
+  if (!SchemaManager::IsIndexNameOverLimit(name)) {
     return false;
   }
+  const auto limit = options::GetMaxIndexNameLen().GetValue();
   VMSDK_LOG(WARNING, ctx) << "Skipping index in db " << db_num
                           << " whose name starts with "
-                          << vmsdk::config::RedactIfNeeded(name.substr(0, 64))
+                          << vmsdk::config::RedactIfNeeded(
+                                 absl::CHexEscape(name.substr(0, 64)))
                           << ": name length " << name.size()
                           << " is above search.max-index-name-length (" << limit
                           << ")";
@@ -451,6 +458,24 @@ absl::StatusOr<std::shared_ptr<IndexSchema>> SchemaManager::GetIndexSchema(
   return existing_entry.value();
 }
 
+absl::StatusOr<data_model::IndexSchema> SchemaManager::GetIndexSchemaMetadata(
+    int db_num, absl::string_view name) const {
+  if (!coordinator_enabled_) {
+    return GenerateIndexNotFoundError(db_num, name);
+  }
+  auto content = coordinator::MetadataManager::Instance().GetEntryContent(
+      kSchemaManagerMetadataTypeName, coordinator::ObjName(db_num, name));
+  if (!content.ok()) {
+    return GenerateIndexNotFoundError(db_num, name);
+  }
+  data_model::IndexSchema index_schema_proto;
+  if (!content->UnpackTo(&index_schema_proto)) {
+    return absl::InternalError(
+        absl::StrCat("Unable to unpack metadata for index schema ", name));
+  }
+  return index_schema_proto;
+}
+
 absl::StatusOr<std::shared_ptr<IndexSchema>>
 SchemaManager::RemoveIndexSchemaInternal(int db_num, absl::string_view name) {
   auto existing_entry = LookupInternal(db_num, name);
@@ -555,13 +580,6 @@ absl::Status SchemaManager::OnMetadataCallback(
     const coordinator::ObjName &obj_name, const google::protobuf::Any *metadata,
     uint64_t fingerprint, uint32_t version) {
   absl::MutexLock lock(&db_to_index_schemas_mutex_);
-  // The entry stays in the metadata, so this node keeps the cluster's
-  // fingerprint and does not reconcile it again on every broadcast.
-  if (metadata != nullptr &&
-      SkipOverlongIndexName(detached_ctx_.get(), obj_name.GetDbNum(),
-                            obj_name.GetName())) {
-    return absl::OkStatus();
-  }
   auto old_schema =
       RemoveIndexSchemaInternal(obj_name.GetDbNum(), obj_name.GetName());
   if (!old_schema.ok() && !absl::IsNotFound(old_schema.status())) {
@@ -570,6 +588,12 @@ absl::Status SchemaManager::OnMetadataCallback(
   absl::Status result = absl::OkStatus();
   if (metadata == nullptr) {
     // Nothing to create — just clean up the old schema below.
+  } else if (SkipOverlongIndexName(detached_ctx_.get(), obj_name.GetDbNum(),
+                                   obj_name.GetName())) {
+    // The old schema, kept under a name the limit now rejects, is removed
+    // above. The entry stays in the metadata, so this node keeps the
+    // cluster's fingerprint and does not reconcile it again on every
+    // broadcast.
   } else {
     auto proposed_schema = std::make_unique<data_model::IndexSchema>();
     if (!metadata->UnpackTo(proposed_schema.get())) {
@@ -907,6 +931,8 @@ absl::Status SchemaManager::LoadIndex(
 
   if (SkipOverlongIndexName(ctx, section->index_schema_contents().db_num(),
                             section->index_schema_contents().name())) {
+    // The skipped section was counted in rdb_restore_total_indexes.
+    Metrics::GetStats().rdb_restore_completed_indexes++;
     return SkipSupplementalContent(std::move(supplemental_iter));
   }
 

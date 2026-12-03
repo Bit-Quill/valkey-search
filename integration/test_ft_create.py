@@ -96,15 +96,31 @@ class TestSearchFTCreateCME(ValkeySearchClusterTestCase):
     )
     def test_index_name_length_limit_skips_cluster_metadata(self):
         """Nodes with a lower limit skip the long index from metadata,
-        FT.INTERNAL_UPDATE and FLUSHALL, and keep applying later changes."""
+        FT.INTERNAL_UPDATE and FLUSHALL, and keep applying later changes. A
+        client can drop the index after every node skipped it."""
         n0 = self.new_client_for_primary(0)
         n1 = self.new_client_for_primary(1)
         n2 = self.new_client_for_primary(2)
         replica = self.get_replication_group(0).get_replica_connection(0)
         set_name_limit(n1, 4)
         set_name_limit(replica, 4)
-        with pytest.raises(valkey.exceptions.ResponseError):
+        # The consistency check stops on the node that skipped the index
+        # instead of retrying until ft-info-timeout-ms and timing out.
+        with pytest.raises(valkey.exceptions.ResponseError) as e:
             create_tag_index(n0, "longname")
+        assert "search.max-index-name-length" in str(e.value)
+        # The index is not rolled back, as for any other failed consistency
+        # check: nodes within their limit keep it, the others skipped it.
+        for client in (n0, n2):
+            waiters.wait_for_true(
+                lambda c=client: c.execute_command("FT._LIST") == [b"longname"]
+            )
+        for client in (n1, replica):
+            assert client.execute_command("FT._LIST") == []
+        with pytest.raises(valkey.exceptions.ResponseError) as e:
+            create_tag_index(n0, "longname")
+        assert "already exists" in str(e.value)
+
         create_tag_index(n0, "ok")
         for client in (n1, replica):
             waiters.wait_for_true(
@@ -117,15 +133,21 @@ class TestSearchFTCreateCME(ValkeySearchClusterTestCase):
             SKIP_LOG
         )
 
-        set_name_limit(n0, 4)
-        n0.execute_command("FLUSHALL")
-        assert n0.execute_command("FT._LIST") == [b"ok"]
+        # Once every node has skipped the index, only the cluster metadata
+        # holds it, and a client can still drop it from there.
+        for client in (n0, n2):
+            set_name_limit(client, 4)
+            client.execute_command("FLUSHALL")
+            assert client.execute_command("FT._LIST") == [b"ok"]
         assert self.get_replication_group(0).primary.does_logfile_contains(
             SKIP_LOG
         )
+        assert n1.execute_command("FT.DROPINDEX", "longname") == b"OK"
+        with pytest.raises(valkey.exceptions.ResponseError) as e:
+            n1.execute_command("FT.DROPINDEX", "longname")
+        assert "Index with name 'longname' not found" in str(e.value)
 
-        assert n2.execute_command("FT.DROPINDEX", "longname") == b"OK"
-        for client in (n0, n1, replica):
+        for client in (n0, n1, n2, replica):
             set_name_limit(client, 1024)
         create_tag_index(n0, "longname")
 
@@ -156,6 +178,24 @@ class TestSearchFTCreateCMD(ValkeySearchTestCaseBase):
         with pytest.raises(valkey.exceptions.ResponseError) as e:
             client.execute_command("FT.CREATE", "ééééa", "SCHEMA", "t", "TAG")
         assert "An index name can have a maximum length of 8." in str(e.value)
+        # MULTI and Lua run the command as the client, so the limit applies.
+        pipe = client.pipeline(transaction=True)
+        pipe.execute_command("FT.CREATE", "ééééa", "SCHEMA", "t", "TAG")
+        result = pipe.execute(raise_on_error=False)
+        assert "An index name can have a maximum length of 8." in str(result[0])
+        with pytest.raises(valkey.exceptions.ResponseError) as e:
+            client.execute_command(
+                "EVAL",
+                "return server.call('FT.CREATE', ARGV[1], 'SCHEMA', 't', 'TAG')",
+                "0",
+                "ééééa",
+            )
+        assert "An index name can have a maximum length of 8." in str(e.value)
+        # Only replicated and replayed drops treat a missing over-limit index
+        # as skipped.
+        with pytest.raises(valkey.exceptions.ResponseError) as e:
+            client.execute_command("FT.DROPINDEX", "ééééa")
+        assert "not found" in str(e.value)
 
     @pytest.mark.parametrize(
         "setup_test", [{"replica_count": 1}], indirect=True
