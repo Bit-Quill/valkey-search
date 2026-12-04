@@ -42,9 +42,6 @@ class CreateConsistencyCheckFanoutOperation
 
   int GenerateReply(ValkeyModuleCtx *ctx, ValkeyModuleString **argv,
                     int argc) override {
-    if (!index_name_length_error_nodes.empty()) {
-      return GenerateErrorReply(ctx);
-    }
     return ValkeyModule_ReplyWithSimpleString(ctx, "OK");
   }
 
@@ -62,10 +59,6 @@ absl::Status FTCreateCmd(ValkeyModuleCtx *ctx, ValkeyModuleString **argv,
   VMSDK_ASSIGN_OR_RETURN(
       auto new_entry_fingerprint_version,
       SchemaManager::Instance().CreateIndexSchema(ctx, index_schema_proto));
-  // CreateIndexSchema rejects a client's over-limit name, so an OK one here
-  // means a non-client create was skipped and there is no index to check.
-  const bool skipped =
-      SchemaManager::IsIndexNameOverLimit(index_schema_proto.name());
 
   // directly handle reply in standalone mode
   // let fanout operation handle reply in cluster mode
@@ -74,7 +67,7 @@ absl::Status FTCreateCmd(ValkeyModuleCtx *ctx, ValkeyModuleString **argv,
   const bool inside_multi_exec = vmsdk::MultiOrLua(ctx);
   if (ValkeySearch::Instance().IsCluster() &&
       ValkeySearch::Instance().UsingCoordinator() && !is_loading &&
-      !inside_multi_exec && !skipped) {
+      !inside_multi_exec) {
     // ft.create consistency check
     unsigned timeout_ms = options::GetFTInfoTimeoutMs().GetValue();
     auto op = new CreateConsistencyCheckFanoutOperation(

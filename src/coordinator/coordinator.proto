@@ -315,10 +315,6 @@ enum FanoutErrorType {
   INDEX_NAME_ERROR = 1;
   INCONSISTENT_STATE_ERROR = 2;
   COMMUNICATION_ERROR = 3;
-  // The index is missing because its name is above the responding node's
-  // search.max-index-name-length, so retrying cannot succeed. Sent as gRPC
-  // OUT_OF_RANGE.
-  INDEX_NAME_LENGTH_ERROR = 4;
 }
 
 message AttributeInfo {

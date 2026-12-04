@@ -32,7 +32,7 @@ The module also has developer-only configurations, intended for testing and diag
 | search.log-level                              | Enum | notice | Controls module log level verbosity. Values: `warning`, `notice`, `verbose`, `debug`. |
 | search.max-attributes                         | Number | 1000 | Controls the max number of attributes per index. Range: 1 to 10000. |
 | search.max-group-key-expansion                | Number | 65536 | Maximum number of groups one record can expand into in an FT.AGGREGATE GROUPBY over multi-value fields; exceeding it fails the query. Range: 1 to 4294967295. |
-| search.max-index-name-length                  | Number | 1024 | Controls the max length, in bytes, of an index name. See the notes below the table. Range: 1 to 1048576. |
+| search.max-index-name-length                  | Number | 1024 | Controls the max length, in bytes, of an index name in a client `FT.CREATE`. Existing indexes are not affected. Range: 1 to 1048576. |
 | search.max-indexes                            | Number | 1000 | Controls the maximum number of search indexes that can be created in the system. Range: 1 to 10000000. |
 | search.max-mutation-queue-size-on-restore     | Number | 10000 | Limits the mutation queue size during RDB restore to prevent memory spikes. Range: 1 to 1000000. |
 | search.max-nonvector-search-results-fetched   | Number | 100000 | Maximum number of matches retained per shard by a non-vector query. See [Vector Range Match](search-query.md#vector-range-match) for `VECTOR_RANGE` behavior. Range: 0 to 4294967295. |
@@ -69,12 +69,6 @@ The module also has developer-only configurations, intended for testing and diag
 | search.vector-unshare-batch-size              | Number | 10240 | Number of vector records unshared per server cron tick. Range: 1 to 4294967295. |
 | search.writer-threads                         | Number | Physical CPU cores | Controls the writer thread pool size; dynamically resizes pool on modification. Range: 1 to 1024. |
 
-`search.max-index-name-length` applies to `FT.CREATE` from a client, including inside `MULTI` and Lua. An index with a longer name that arrives any other way is skipped with a warning in the log, and the other indexes still load. That covers RDB and AOF load, replication, cluster metadata, and the re-create after a cluster mode `FLUSHALL` or `FLUSHDB`. An index skipped at load is absent from the next RDB save or AOF rewrite and is lost from then on, so raise the limit before upgrading and restarting a node that has an index named over the default 1024 bytes. Set the same value on every node of a cluster. In cluster mode:
-
-- Lowering the limit below the name of a live index removes that index from the node at its next metadata update or flush.
-- A clustered `FT.CREATE` fails at once when a node's limit is below the name length. The index is not rolled back: it stays on the nodes whose limit allows it, as after any other failed consistency check.
-- `FT.INFO` with `CLUSTER` or `PRIMARY` fails at once when a node skipped the index.
-- While `search.enable-partial-results` is on, searches of a skipped index leave out that shard's documents with no error.
-- Raising the limit does not restore a skipped index. Drop it with `FT.DROPINDEX`, which works on any node even when no node has the index, then re-create it.
+`search.max-index-name-length` applies only to `FT.CREATE` from a client, including inside `MULTI` and Lua. Indexes that already exist keep their names: they load from RDB and AOF, replicate, and stay in cluster metadata even when the name is longer than the limit. Lowering the limit does not remove an existing index.
 
 `search.vector-chunk-huge-pages` takes effect when the server provides the external memory APIs (Valkey 9.2+) and transparent huge pages are not disabled for the process or host. Vector memory is then allocated and counted in 2 MB units, so a small index reports a few MB more `used_memory`. A 2 MB chunk is released only when all the vectors in it are deleted, so after most keys of a FLAT index are deleted, `used_memory` stays near its peak until new vectors reuse the space.

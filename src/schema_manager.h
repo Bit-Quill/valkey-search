@@ -62,11 +62,6 @@ class SchemaManager {
   absl::StatusOr<std::shared_ptr<IndexSchema>> GetIndexSchema(
       int db_num, absl::string_view name) const
       ABSL_LOCKS_EXCLUDED(db_to_index_schemas_mutex_);
-  // The cluster metadata of an index, which can exist while this node holds no
-  // schema for it because the name is over search.max-index-name-length.
-  // NotFound in non-coordinated mode or when there is no such entry.
-  absl::StatusOr<data_model::IndexSchema> GetIndexSchemaMetadata(
-      int db_num, absl::string_view name) const;
   absl::flat_hash_set<std::string> GetIndexSchemasInDB(int db_num) const;
   // TODO Investigate storing aggregated counters to optimize stats
   // generation.
@@ -121,9 +116,6 @@ class SchemaManager {
 
   static void InitInstance(std::unique_ptr<SchemaManager> instance);
   static SchemaManager &Instance();
-
-  // True when `name` is longer than search.max-index-name-length.
-  static bool IsIndexNameOverLimit(absl::string_view name);
 
   absl::Status LoadIndex(ValkeyModuleCtx *ctx,
                          std::unique_ptr<data_model::RDBSection> section,

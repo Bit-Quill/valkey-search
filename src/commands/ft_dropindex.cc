@@ -5,9 +5,6 @@
  *
  */
 
-#include <string>
-#include <vector>
-
 #include "absl/status/status.h"
 #include "absl/strings/string_view.h"
 #include "src/acl.h"
@@ -114,39 +111,15 @@ absl::Status FTDropIndexCmd(ValkeyModuleCtx *ctx, ValkeyModuleString **argv,
   }
   auto index_schema_name = vmsdk::ToStringView(argv[1]);
 
-  const int db_num = ValkeyModule_GetSelectedDb(ctx);
-  auto index_schema =
-      SchemaManager::Instance().GetIndexSchema(db_num, index_schema_name);
-  if (absl::IsNotFound(index_schema.status()) &&
-      SchemaManager::IsIndexNameOverLimit(index_schema_name)) {
-    // This node skipped the index for its name length. A client can still drop
-    // it from the cluster metadata, which may hold it while no node has it.
-    // AOF replay and replicated FT.DROPINDEX go on to reply OK and replicate,
-    // like the skipped FT.CREATE.
-    if (vmsdk::IsRealUserClient(ctx)) {
-      VMSDK_ASSIGN_OR_RETURN(auto index_schema_proto,
-                             SchemaManager::Instance().GetIndexSchemaMetadata(
-                                 db_num, index_schema_name));
-      // Like IndexSchema::GetKeyPrefixes, no prefix means every key.
-      std::vector<std::string> prefixes(
-          index_schema_proto.subscribed_key_prefixes().begin(),
-          index_schema_proto.subscribed_key_prefixes().end());
-      if (prefixes.empty()) {
-        prefixes.emplace_back();
-      }
-      VMSDK_RETURN_IF_ERROR(
-          AclPrefixCheck(ctx, acl::KeyAccess::kWrite, prefixes));
-      VMSDK_RETURN_IF_ERROR(SchemaManager::Instance().RemoveIndexSchema(
-          db_num, index_schema_name));
-    }
-  } else {
-    VMSDK_RETURN_IF_ERROR(index_schema.status());
-    VMSDK_RETURN_IF_ERROR(AclPrefixCheck(ctx, acl::KeyAccess::kWrite,
-                                         (*index_schema)->GetKeyPrefixes()));
+  VMSDK_ASSIGN_OR_RETURN(
+      auto index_schema,
+      SchemaManager::Instance().GetIndexSchema(ValkeyModule_GetSelectedDb(ctx),
+                                               index_schema_name));
+  VMSDK_RETURN_IF_ERROR(AclPrefixCheck(ctx, acl::KeyAccess::kWrite,
+                                       index_schema->GetKeyPrefixes()));
 
-    VMSDK_RETURN_IF_ERROR(
-        SchemaManager::Instance().RemoveIndexSchema(db_num, index_schema_name));
-  }
+  VMSDK_RETURN_IF_ERROR(SchemaManager::Instance().RemoveIndexSchema(
+      ValkeyModule_GetSelectedDb(ctx), index_schema_name));
 
   // directly handle reply in standalone mode
   // let fanout operation handle reply in cluster mode

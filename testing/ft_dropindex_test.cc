@@ -12,7 +12,6 @@
 #include <string>
 #include <vector>
 
-#include "absl/cleanup/cleanup.h"
 #include "absl/status/status.h"
 #include "google/protobuf/text_format.h"
 #include "gtest/gtest.h"
@@ -27,10 +26,6 @@
 #include "vmsdk/src/valkey_module_api/valkey_module.h"
 
 namespace valkey_search {
-
-namespace options {
-vmsdk::config::Number& GetMaxIndexNameLen();
-}
 
 namespace {
 
@@ -251,26 +246,6 @@ INSTANTIATE_TEST_SUITE_P(
     [](const TestParamInfo<MultiFtDropIndexTestCase>& info) {
       return info.param.test_name;
     });
-
-// A non-user client (AOF replay, replication) dropping a missing index gets
-// OK only when the name is over search.max-index-name-length, which means this
-// node skipped the index.
-TEST_F(FTDropIndexTest, NonUserClientDropOfMissingIndex) {
-  VMSDK_EXPECT_OK(options::GetMaxIndexNameLen().SetValue(4));
-  absl::Cleanup restore = [] {
-    VMSDK_EXPECT_OK(options::GetMaxIndexNameLen().SetValue(1024));
-  };
-  for (const auto& [name, expected] :
-       {std::pair{"longname", absl::StatusCode::kOk},
-        std::pair{"name", absl::StatusCode::kNotFound}}) {
-    ValkeyModuleString* argv[2];
-    argv[0] = TestValkeyModule_CreateStringPrintf(&fake_ctx_, "FT.DROPINDEX");
-    argv[1] = TestValkeyModule_CreateStringPrintf(&fake_ctx_, "%s", name);
-    EXPECT_EQ(FTDropIndexCmd(&fake_ctx_, argv, 2).code(), expected) << name;
-    TestValkeyModule_FreeString(&fake_ctx_, argv[0]);
-    TestValkeyModule_FreeString(&fake_ctx_, argv[1]);
-  }
-}
 
 // Test replication behavior based on coordinator setting
 TEST_F(FTDropIndexTest, ReplicationBehaviorCoordinatorEnabled) {

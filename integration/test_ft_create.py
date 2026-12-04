@@ -53,18 +53,9 @@ def ft_create_fails_on_replica(primary_client, replica_client):
     assert "You can't write against a read only replica" in str(e.value)
 
 
-SKIP_LOG = "is above search.max-index-name-length (4)"
-
-
 def set_name_limit(client, limit):
     client.execute_command(
         "CONFIG", "SET", "search.max-index-name-length", str(limit)
-    )
-
-
-def set_panic_on_propagation_error(client):
-    client.execute_command(
-        "CONFIG", "SET", "propagation-error-behavior", "panic"
     )
 
 
@@ -90,66 +81,6 @@ class TestSearchFTCreateCME(ValkeySearchClusterTestCase):
         ft_create_fails_on_replica(
             rg.get_primary_connection(), rg.get_replica_connection(0)
         )
-
-    @pytest.mark.parametrize(
-        "setup_test", [{"replica_count": 1}], indirect=True
-    )
-    def test_index_name_length_limit_skips_cluster_metadata(self):
-        """Nodes with a lower limit skip the long index from metadata,
-        FT.INTERNAL_UPDATE and FLUSHALL, and keep applying later changes. A
-        client can drop the index after every node skipped it."""
-        n0 = self.new_client_for_primary(0)
-        n1 = self.new_client_for_primary(1)
-        n2 = self.new_client_for_primary(2)
-        replica = self.get_replication_group(0).get_replica_connection(0)
-        set_name_limit(n1, 4)
-        set_name_limit(replica, 4)
-        # The consistency check stops on the node that skipped the index
-        # instead of retrying until ft-info-timeout-ms and timing out.
-        with pytest.raises(valkey.exceptions.ResponseError) as e:
-            create_tag_index(n0, "longname")
-        assert "search.max-index-name-length" in str(e.value)
-        # The index is not rolled back, as for any other failed consistency
-        # check: nodes within their limit keep it, the others skipped it.
-        for client in (n0, n2):
-            waiters.wait_for_true(
-                lambda c=client: c.execute_command("FT._LIST") == [b"longname"]
-            )
-        for client in (n1, replica):
-            assert client.execute_command("FT._LIST") == []
-        with pytest.raises(valkey.exceptions.ResponseError) as e:
-            create_tag_index(n0, "longname")
-        assert "already exists" in str(e.value)
-
-        create_tag_index(n0, "ok")
-        for client in (n1, replica):
-            waiters.wait_for_true(
-                lambda c=client: c.execute_command("FT._LIST") == [b"ok"]
-            )
-        assert self.get_replication_group(1).primary.does_logfile_contains(
-            SKIP_LOG
-        )
-        assert self.get_replication_group(0).replicas[0].does_logfile_contains(
-            SKIP_LOG
-        )
-
-        # Once every node has skipped the index, only the cluster metadata
-        # holds it, and a client can still drop it from there.
-        for client in (n0, n2):
-            set_name_limit(client, 4)
-            client.execute_command("FLUSHALL")
-            assert client.execute_command("FT._LIST") == [b"ok"]
-        assert self.get_replication_group(0).primary.does_logfile_contains(
-            SKIP_LOG
-        )
-        assert n1.execute_command("FT.DROPINDEX", "longname") == b"OK"
-        with pytest.raises(valkey.exceptions.ResponseError) as e:
-            n1.execute_command("FT.DROPINDEX", "longname")
-        assert "Index with name 'longname' not found" in str(e.value)
-
-        for client in (n0, n1, n2, replica):
-            set_name_limit(client, 1024)
-        create_tag_index(n0, "longname")
 
 
 class TestSearchFTCreateCMD(ValkeySearchTestCaseBase):
@@ -178,75 +109,39 @@ class TestSearchFTCreateCMD(ValkeySearchTestCaseBase):
         with pytest.raises(valkey.exceptions.ResponseError) as e:
             client.execute_command("FT.CREATE", "ééééa", "SCHEMA", "t", "TAG")
         assert "An index name can have a maximum length of 8." in str(e.value)
-        # MULTI and Lua run the command as the client, so the limit applies.
+        # MULTI runs the command as the client, so the limit applies.
         pipe = client.pipeline(transaction=True)
         pipe.execute_command("FT.CREATE", "ééééa", "SCHEMA", "t", "TAG")
         result = pipe.execute(raise_on_error=False)
         assert "An index name can have a maximum length of 8." in str(result[0])
 
-    @pytest.mark.parametrize(
-        "setup_test", [{"replica_count": 1}], indirect=True
-    )
-    def test_index_name_length_limit_skips_on_replica(self):
-        """A replica with a lower limit skips the long index, live and on
-        full sync, and keeps applying the stream."""
-        primary = self.get_primary_connection()
-        replica = self.get_replica_connection(0)
-        set_name_limit(replica, 4)
-        create_tag_index(primary, "longname")
-        create_tag_index(primary, "ok")
-        primary.execute_command("WAIT", "1", "0")
-        assert replica.execute_command("FT._LIST") == [b"ok"]
-        assert self.rg.replicas[0].does_logfile_contains(SKIP_LOG)
-
-        node = self.start_new_server(is_primary=False)
-        set_name_limit(node.client, 4)
-        self.rg.replicas.append(node)
-        self.nodes.append(node)
-        self.rg.setup_replications_cmd()
-        waiters.wait_for_true(
-            lambda: node.client.execute_command("FT._LIST") == [b"ok"]
-        )
-        assert node.does_logfile_contains(SKIP_LOG)
-
-        for client in (replica, node.client):
-            set_panic_on_propagation_error(client)
-        primary.execute_command("FT.DROPINDEX", "longname")
-        primary.execute_command("WAIT", "2", "5000")
-        for client in (replica, node.client):
-            assert client.execute_command("FT._LIST") == [b"ok"]
-
-    def test_index_name_length_limit_skips_rdb_load(self):
-        """A restart skips the long index and loads the rest."""
+    def test_index_name_length_limit_keeps_existing_index_on_restart(self):
+        """Lowering the limit keeps an existing long index across a restart."""
         client = self.server.get_new_client()
         create_tag_index(client, "longname")
-        create_tag_index(client, "ok")
+        client.execute_command("HSET", "d:1", "t", "x")
         set_name_limit(client, 4)
         client.execute_command("CONFIG", "REWRITE")
         client.execute_command("SAVE")
         self.server.restart(remove_rdb=False)
         client = self.server.get_new_client()
-        assert client.execute_command("FT._LIST") == [b"ok"]
-        assert self.rg.primary.does_logfile_contains(SKIP_LOG)
-
-    def test_index_name_length_limit_skips_aof_replay(self):
-        """AOF replay skips the long index and replays the rest."""
-        client = self.server.get_new_client()
-        client.execute_command("CONFIG", "SET", "appendonly", "yes")
+        assert client.execute_command("FT._LIST") == [b"longname"]
         waiters.wait_for_true(
-            lambda: client.info("persistence")["aof_rewrite_in_progress"] == 0
-            and client.info("persistence")["aof_rewrite_scheduled"] == 0
+            lambda: client.execute_command("FT.SEARCH", "longname", "@t:{x}")[0]
+            == 1
         )
-        create_tag_index(client, "longname")
-        create_tag_index(client, "ok")
-        client.execute_command("FT.DROPINDEX", "longname")
-        set_name_limit(client, 4)
-        set_panic_on_propagation_error(client)
-        client.execute_command("CONFIG", "REWRITE")
-        self.server.restart(remove_rdb=False)
-        client = self.server.get_new_client()
-        assert client.execute_command("FT._LIST") == [b"ok"]
-        assert self.rg.primary.does_logfile_contains(SKIP_LOG)
+
+    @pytest.mark.parametrize(
+        "setup_test", [{"replica_count": 1}], indirect=True
+    )
+    def test_index_name_length_limit_replicates_existing_index(self):
+        """A replica with a lower limit still receives an existing long index."""
+        primary = self.get_primary_connection()
+        replica = self.get_replica_connection(0)
+        set_name_limit(replica, 4)
+        create_tag_index(primary, "longname")
+        primary.execute_command("WAIT", "1", "0")
+        assert replica.execute_command("FT._LIST") == [b"longname"]
 
     def test_same_field_as_text_and_tag(self):
         """Regression test for issue #1195.

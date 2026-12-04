@@ -22,7 +22,6 @@
 #include "absl/log/check.h"
 #include "absl/status/status.h"
 #include "absl/status/statusor.h"
-#include "absl/strings/escaping.h"
 #include "absl/strings/match.h"
 #include "absl/strings/str_cat.h"
 #include "absl/strings/str_format.h"
@@ -79,8 +78,8 @@ vmsdk::config::Number &GetMaxIndexes() {
   return dynamic_cast<vmsdk::config::Number &>(*max_indexes);
 }
 
-/// Register the "--max-index-name-length" flag. Controls the max length of an
-/// index name.
+/// Register the "--max-index-name-length" flag. Limits the length of an index
+/// name that a client creates. Existing indexes keep their names.
 static auto max_index_name_len =
     vmsdk::config::NumberBuilder(kMaxIndexNameLenConfig,   // name
                                  kMaxIndexNameLenDefault,  // default size
@@ -212,30 +211,7 @@ absl::Status SchemaManager::ImportIndexSchema(
   return absl::OkStatus();
 }
 
-bool SchemaManager::IsIndexNameOverLimit(absl::string_view name) {
-  return name.size() >
-         static_cast<size_t>(options::GetMaxIndexNameLen().GetValue());
-}
-
 namespace {
-
-// Logs and returns true when a loaded or received index has a name over the
-// limit, so the caller skips that index and goes on with the rest.
-bool SkipOverlongIndexName(ValkeyModuleCtx *ctx, uint32_t db_num,
-                           absl::string_view name) {
-  if (!SchemaManager::IsIndexNameOverLimit(name)) {
-    return false;
-  }
-  const auto limit = options::GetMaxIndexNameLen().GetValue();
-  VMSDK_LOG(WARNING, ctx) << "Skipping index in db " << db_num
-                          << " whose name starts with "
-                          << vmsdk::config::RedactIfNeeded(
-                                 absl::CHexEscape(name.substr(0, 64)))
-                          << ": name length " << name.size()
-                          << " is above search.max-index-name-length (" << limit
-                          << ")";
-  return true;
-}
 
 // Two prefix lists can match a common key iff some prefix of one is a prefix
 // of the other. The empty prefix matches every key, so a list containing it
@@ -398,16 +374,14 @@ absl::Status SchemaManager::CreateIndexSchemaInternal(
 absl::StatusOr<coordinator::IndexFingerprintVersion>
 SchemaManager::CreateIndexSchema(
     ValkeyModuleCtx *ctx, const data_model::IndexSchema &index_schema_proto) {
-  // AOF replay and replicated FT.CREATE skip instead of failing, like loads.
+  // Only a client's FT.CREATE is limited. Loads, replication, AOF replay and
+  // cluster metadata keep indexes that already exist, whatever their name.
   if (vmsdk::IsRealUserClient(ctx)) {
     const auto max_index_name_len = options::GetMaxIndexNameLen().GetValue();
     VMSDK_RETURN_IF_ERROR(vmsdk::VerifyRange(index_schema_proto.name().length(),
                                              std::nullopt, max_index_name_len))
         << "An index name can have a maximum length of " << max_index_name_len
         << ".";
-  } else if (SkipOverlongIndexName(ctx, index_schema_proto.db_num(),
-                                   index_schema_proto.name())) {
-    return coordinator::IndexFingerprintVersion();
   }
   const auto max_indexes = options::GetMaxIndexes().GetValue();
 
@@ -456,24 +430,6 @@ absl::StatusOr<std::shared_ptr<IndexSchema>> SchemaManager::GetIndexSchema(
     return GenerateIndexNotFoundError(db_num, name);
   }
   return existing_entry.value();
-}
-
-absl::StatusOr<data_model::IndexSchema> SchemaManager::GetIndexSchemaMetadata(
-    int db_num, absl::string_view name) const {
-  if (!coordinator_enabled_) {
-    return GenerateIndexNotFoundError(db_num, name);
-  }
-  auto content = coordinator::MetadataManager::Instance().GetEntryContent(
-      kSchemaManagerMetadataTypeName, coordinator::ObjName(db_num, name));
-  if (!content.ok()) {
-    return GenerateIndexNotFoundError(db_num, name);
-  }
-  data_model::IndexSchema index_schema_proto;
-  if (!content->UnpackTo(&index_schema_proto)) {
-    return absl::InternalError(
-        absl::StrCat("Unable to unpack metadata for index schema ", name));
-  }
-  return index_schema_proto;
 }
 
 absl::StatusOr<std::shared_ptr<IndexSchema>>
@@ -588,12 +544,6 @@ absl::Status SchemaManager::OnMetadataCallback(
   absl::Status result = absl::OkStatus();
   if (metadata == nullptr) {
     // Nothing to create — just clean up the old schema below.
-  } else if (SkipOverlongIndexName(detached_ctx_.get(), obj_name.GetDbNum(),
-                                   obj_name.GetName())) {
-    // The old schema, kept under a name the limit now rejects, is removed
-    // above. The entry stays in the metadata, so this node keeps the
-    // cluster's fingerprint and does not reconcile it again on every
-    // broadcast.
   } else {
     auto proposed_schema = std::make_unique<data_model::IndexSchema>();
     if (!metadata->UnpackTo(proposed_schema.get())) {
@@ -767,7 +717,7 @@ void SchemaManager::FlushDBIndexSchemas(ValkeyModuleCtx *ctx, int db_num,
                               << flush_cmd << " of DB " << db_num;
       continue;
     }
-    if (coordinator_enabled_ && !SkipOverlongIndexName(ctx, db_num, name)) {
+    if (coordinator_enabled_) {
       // In coordinated mode - we recreate the indices, since they are a
       // cluster-level construct, not a node-level construct. To delete,
       // FT.DROPINDEX must be done explicitly.
@@ -927,13 +877,6 @@ absl::Status SchemaManager::LoadIndex(
   if (section->type() != data_model::RDB_SECTION_INDEX_SCHEMA) {
     return absl::InternalError(
         "Unexpected RDB section type passed to SchemaManager");
-  }
-
-  if (SkipOverlongIndexName(ctx, section->index_schema_contents().db_num(),
-                            section->index_schema_contents().name())) {
-    // The skipped section was counted in rdb_restore_total_indexes.
-    Metrics::GetStats().rdb_restore_completed_indexes++;
-    return SkipSupplementalContent(std::move(supplemental_iter));
   }
 
   // Load the index schema into memory
