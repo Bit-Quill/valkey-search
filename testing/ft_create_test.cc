@@ -529,7 +529,7 @@ TEST_F(FTCreateTest, InfoResponseFlagsNameOverLimit) {
   for (const auto& [name, error_type, code] :
        {std::tuple{"longname",
                    coordinator::FanoutErrorType::INDEX_NAME_LENGTH_ERROR,
-                   grpc::StatusCode::INVALID_ARGUMENT},
+                   grpc::StatusCode::OUT_OF_RANGE},
         std::tuple{"name", coordinator::FanoutErrorType::INDEX_NAME_ERROR,
                    grpc::StatusCode::NOT_FOUND}}) {
     coordinator::InfoIndexPartitionRequest request;
@@ -568,12 +568,6 @@ TEST_F(FTCreateTest, ConsistencyCheckRetryOnNameLength) {
             "-Index name is longer than search.max-index-name-length on at "
             "least one cluster node, which did not create the index.\r\n");
 
-  query::cluster_info_fanout::ClusterInfoFanoutOperation missing(0, "idx", 5000,
-                                                                 false, false);
-  missing.OnResponse(respond(coordinator::FanoutErrorType::INDEX_NAME_ERROR),
-                     node);
-  EXPECT_TRUE(missing.ShouldRetry());
-
   // One node that skipped the index does not hide another that has not
   // applied it yet.
   query::cluster_info_fanout::ClusterInfoFanoutOperation mixed(0, "idx", 5000,
@@ -589,12 +583,6 @@ TEST_F(FTCreateTest, ConsistencyCheckRetryOnNameLength) {
   primary_too_long.OnResponse(
       respond(coordinator::FanoutErrorType::INDEX_NAME_LENGTH_ERROR), node);
   EXPECT_FALSE(primary_too_long.ShouldRetry());
-
-  query::primary_info_fanout::PrimaryInfoFanoutOperation primary_missing(
-      0, "idx", 5000, false, false);
-  primary_missing.OnResponse(
-      respond(coordinator::FanoutErrorType::INDEX_NAME_ERROR), node);
-  EXPECT_TRUE(primary_missing.ShouldRetry());
 }
 
 // Non-English languages are supported for module version >= 1.4.

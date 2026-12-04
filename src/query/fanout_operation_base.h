@@ -148,7 +148,8 @@ class FanoutOperationBase {
                       coordinator::FanoutErrorType::INDEX_NAME_ERROR);
                   break;
                 }
-                case grpc::StatusCode::INVALID_ARGUMENT: {
+                // Only the Info handler sends OUT_OF_RANGE, for a skipped name.
+                case grpc::StatusCode::OUT_OF_RANGE: {
                   resp.set_error_type(
                       coordinator::FanoutErrorType::INDEX_NAME_LENGTH_ERROR);
                   break;

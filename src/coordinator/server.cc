@@ -412,7 +412,7 @@ Service::GenerateInfoResponse(
     response.set_error_type(
         name_too_long ? coordinator::FanoutErrorType::INDEX_NAME_LENGTH_ERROR
                       : coordinator::FanoutErrorType::INDEX_NAME_ERROR);
-    grpc::Status error_status(name_too_long ? grpc::StatusCode::INVALID_ARGUMENT
+    grpc::Status error_status(name_too_long ? grpc::StatusCode::OUT_OF_RANGE
                                             : grpc::StatusCode::NOT_FOUND,
                               status_or_schema.status().ToString());
     return std::make_pair(error_status, response);

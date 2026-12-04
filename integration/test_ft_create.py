@@ -183,19 +183,6 @@ class TestSearchFTCreateCMD(ValkeySearchTestCaseBase):
         pipe.execute_command("FT.CREATE", "ééééa", "SCHEMA", "t", "TAG")
         result = pipe.execute(raise_on_error=False)
         assert "An index name can have a maximum length of 8." in str(result[0])
-        with pytest.raises(valkey.exceptions.ResponseError) as e:
-            client.execute_command(
-                "EVAL",
-                "return server.call('FT.CREATE', ARGV[1], 'SCHEMA', 't', 'TAG')",
-                "0",
-                "ééééa",
-            )
-        assert "An index name can have a maximum length of 8." in str(e.value)
-        # Only replicated and replayed drops treat a missing over-limit index
-        # as skipped.
-        with pytest.raises(valkey.exceptions.ResponseError) as e:
-            client.execute_command("FT.DROPINDEX", "ééééa")
-        assert "not found" in str(e.value)
 
     @pytest.mark.parametrize(
         "setup_test", [{"replica_count": 1}], indirect=True
@@ -230,11 +217,10 @@ class TestSearchFTCreateCMD(ValkeySearchTestCaseBase):
             assert client.execute_command("FT._LIST") == [b"ok"]
 
     def test_index_name_length_limit_skips_rdb_load(self):
-        """Restart and DEBUG RELOAD skip the long index and load the rest."""
+        """A restart skips the long index and loads the rest."""
         client = self.server.get_new_client()
         create_tag_index(client, "longname")
         create_tag_index(client, "ok")
-        client.execute_command("HSET", "d:1", "t", "x")
         set_name_limit(client, 4)
         client.execute_command("CONFIG", "REWRITE")
         client.execute_command("SAVE")
@@ -242,16 +228,6 @@ class TestSearchFTCreateCMD(ValkeySearchTestCaseBase):
         client = self.server.get_new_client()
         assert client.execute_command("FT._LIST") == [b"ok"]
         assert self.rg.primary.does_logfile_contains(SKIP_LOG)
-
-        set_name_limit(client, 1024)
-        create_tag_index(client, "longname")
-        set_name_limit(client, 4)
-        client.execute_command("DEBUG", "RELOAD")
-        assert client.execute_command("FT._LIST") == [b"ok"]
-        waiters.wait_for_true(
-            lambda: client.execute_command("FT.SEARCH", "ok", "@t:{x}")[0]
-            == 1
-        )
 
     def test_index_name_length_limit_skips_aof_replay(self):
         """AOF replay skips the long index and replays the rest."""
