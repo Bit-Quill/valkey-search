@@ -38,7 +38,7 @@ FT.CREATE <index-name>
 
 `ON`, if given, must immediately follow the index name. The other options before `SCHEMA` may appear in any order. `PREFIX` may be given only once.
 
-- `<index-name>` (required): This is the name you give to your index. If an index with the same name exists already, an error is returned.
+- `<index-name>` (required): This is the name you give to your index. If an index with the same name exists already, an error is returned. The name can be at most `search.max-index-name-length` bytes long, 1024 by default. See [Configurables](../topics/search-configurables.md).
 
 - `ON HASH | ON JSON` (optional): Only keys that match the specified type are included into this index. If omitted, HASH is assumed.
 

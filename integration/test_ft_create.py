@@ -5,6 +5,7 @@ from valkey_search_test_case import (
 import valkey
 import pytest
 from valkeytestframework.conftest import resource_port_tracker
+from valkeytestframework.util import waiters
 import os
 
 INDEX_NAME = "test_replica_index"
@@ -52,6 +53,19 @@ def ft_create_fails_on_replica(primary_client, replica_client):
     assert "You can't write against a read only replica" in str(e.value)
 
 
+def set_name_limit(client, limit):
+    client.execute_command(
+        "CONFIG", "SET", "search.max-index-name-length", str(limit)
+    )
+
+
+def create_tag_index(client, name):
+    assert client.execute_command(
+        "FT.CREATE", name, "ON", "HASH", "PREFIX", "1", "d:",
+        "SCHEMA", "t", "TAG"
+    ) == b"OK"
+
+
 class TestSearchFTCreateCME(ValkeySearchClusterTestCase):
     """
     Test suite for FT.CREATE search command. We expect that
@@ -84,6 +98,50 @@ class TestSearchFTCreateCMD(ValkeySearchTestCaseBase):
             self.get_primary_connection(),
             self.get_replica_connection(0),
         )
+
+    def test_index_name_length_limit(self):
+        """The limit counts bytes, so 4 two-byte characters fit in 8."""
+        client = self.server.get_new_client()
+        set_name_limit(client, 8)
+        assert client.execute_command(
+            "FT.CREATE", "éééé", "SCHEMA", "t", "TAG"
+        ) == b"OK"
+        with pytest.raises(valkey.exceptions.ResponseError) as e:
+            client.execute_command("FT.CREATE", "ééééa", "SCHEMA", "t", "TAG")
+        assert "An index name can have a maximum length of 8." in str(e.value)
+        # MULTI runs the command as the client, so the limit applies.
+        pipe = client.pipeline(transaction=True)
+        pipe.execute_command("FT.CREATE", "ééééa", "SCHEMA", "t", "TAG")
+        result = pipe.execute(raise_on_error=False)
+        assert "An index name can have a maximum length of 8." in str(result[0])
+
+    def test_index_name_length_limit_keeps_existing_index_on_restart(self):
+        """Lowering the limit keeps an existing long index across a restart."""
+        client = self.server.get_new_client()
+        create_tag_index(client, "longname")
+        client.execute_command("HSET", "d:1", "t", "x")
+        set_name_limit(client, 4)
+        client.execute_command("CONFIG", "REWRITE")
+        client.execute_command("SAVE")
+        self.server.restart(remove_rdb=False)
+        client = self.server.get_new_client()
+        assert client.execute_command("FT._LIST") == [b"longname"]
+        waiters.wait_for_true(
+            lambda: client.execute_command("FT.SEARCH", "longname", "@t:{x}")[0]
+            == 1
+        )
+
+    @pytest.mark.parametrize(
+        "setup_test", [{"replica_count": 1}], indirect=True
+    )
+    def test_index_name_length_limit_replicates_existing_index(self):
+        """A replica with a lower limit still receives an existing long index."""
+        primary = self.get_primary_connection()
+        replica = self.get_replica_connection(0)
+        set_name_limit(replica, 4)
+        create_tag_index(primary, "longname")
+        primary.execute_command("WAIT", "1", "0")
+        assert replica.execute_command("FT._LIST") == [b"longname"]
 
     def test_same_field_as_text_and_tag(self):
         """Regression test for issue #1195.
