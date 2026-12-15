@@ -5,7 +5,9 @@ from valkey_search_test_case import (
 import valkey
 import pytest
 from valkeytestframework.conftest import resource_port_tracker
+from valkeytestframework.util import waiters
 import os
+import struct
 
 INDEX_NAME = "test_replica_index"
 CREATE_INDEX_SCHEMA = [
@@ -187,11 +189,7 @@ class TestSearchFTCreateCMD(ValkeySearchTestCaseBase):
         the value, so FT.CREATE must reject them for every field type.
         """
         client = self.server.get_new_client()
-        field_types = [
-            ["TAG"], ["NUMERIC"], ["TEXT"],
-            ["VECTOR", "FLAT", "6", "TYPE", "FLOAT32", "DIM", "2",
-             "DISTANCE_METRIC", "L2"],
-        ]
+        field_types = [["TAG"], ["NUMERIC"], ["TEXT"]]
         for identifier in ["y", ".y", "nested.y"]:
             for field_type in field_types:
                 with pytest.raises(valkey.exceptions.ResponseError) as e:
@@ -214,6 +212,30 @@ class TestSearchFTCreateCMD(ValkeySearchTestCaseBase):
             )
         assert "contains invalid character" in str(e.value)
         assert client.execute_command("FT._LIST") == []
+
+    def test_json_legacy_path_vector_accepted(self):
+        """Legacy JSON paths on VECTOR fields index on main, so keep them."""
+        client = self.server.get_new_client()
+        vector = ["VECTOR", "FLAT", "6", "TYPE", "FLOAT32", "DIM", "2",
+                  "DISTANCE_METRIC", "L2"]
+        client.execute_command(
+            "JSON.SET", "k", "$", '{"vec":[1,2],"nested":{"vec":[3,4]}}')
+        for i, identifier in enumerate(
+                ["$.vec", ".vec", "vec", "nested.vec", "$['vec']"]):
+            name = f"idx{i}"
+            client.execute_command(
+                "FT.CREATE", name, "ON", "JSON", "SCHEMA", identifier,
+                "AS", "vec", *vector)
+            # KNN must return the key for every accepted spelling.
+            blob = struct.pack("<2f", 1.0, 2.0)
+            # Backfill runs in the background, so wait for it.
+            def knn(name=name):
+                return client.execute_command(
+                    "FT.SEARCH", name, "*=>[KNN 1 @vec $b]",
+                    "PARAMS", "2", "b", blob, "DIALECT", "2")
+            waiters.wait_for_true(lambda: knn()[0] == 1)
+            res = knn()
+            assert res[0] == 1 and res[1] == b"k", (identifier, res)
 
 
 class TestFTCreateJsonAof(ValkeySearchTestCaseBase):
