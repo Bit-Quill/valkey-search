@@ -858,6 +858,26 @@ absl::StatusOr<data_model::IndexSchema> ParseFTCreateArgs(
                            schema_text_defaults),
         _.SetPrepend() << "Invalid field type for field `"
                        << attribute_identifier << "`: ");
+    // JSON attributes are read through a JSONPath (`$...`). Other identifiers,
+    // including legacy JSON paths, are unsupported for TAG, NUMERIC and TEXT:
+    // JSON.GET returns a legacy path's value unwrapped, and ingestion keeps
+    // only values wrapped in `[...]`, so the attribute stays empty.
+    // VECTOR is exempt: its value is itself an array, so it survives and
+    // VectorType::NormalizeStringAttribute accepts it with or without the
+    // wrapper. Legacy VECTOR paths index on main, so rejecting them would
+    // break existing users.
+    // AOF replay and replicated commands skip the check, so an index created
+    // before it was added is still restored rather than dropped.
+    if (on_data_type ==
+            data_model::AttributeDataType::ATTRIBUTE_DATA_TYPE_JSON &&
+        attribute->index().index_type_case() !=
+            data_model::Index::IndexTypeCase::kVectorIndex &&
+        !absl::StartsWith(attribute_identifier, "$") &&
+        vmsdk::IsRealUserClient(ctx)) {
+      return absl::InvalidArgumentError(
+          absl::StrCat("Invalid JSON path `", attribute_identifier,
+                       "`: a JSON attribute path must start with `$`"));
+    }
     if (attribute_aliases.find(attribute->alias()) != attribute_aliases.end()) {
       return absl::InvalidArgumentError(
           absl::StrCat("Duplicate field in schema - ", attribute->alias()));
